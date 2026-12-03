@@ -15,6 +15,7 @@ import event_engine as E  # noqa: E402
 from map_view import make_map  # noqa: E402
 import venue_catalog as VC  # noqa: E402
 import groq_chatbot as GC  # noqa: E402
+importlib.reload(GC)
 import ui_theme as UI  # noqa: E402
 importlib.reload(UI)
 import plan_checker as CHK  # noqa: E402
@@ -22,6 +23,7 @@ import wizard as WIZ  # noqa: E402
 importlib.reload(WIZ)
 import prediction_engine as PE  # noqa: E402
 import operational_engine as OE  # noqa: E402
+import executive_briefs as EB  # noqa: E402
 import traffic_profiles as TP  # noqa: E402
 import osm_download as OD  # noqa: E402
 from translations import t, get_sipoc_df, build_telugu_report  # noqa: E402
@@ -128,15 +130,22 @@ if not st.session_state.get("plan_ready", False):
 wiz = st.session_state.get("wizard_override", {})
 suggestions = VC.get_hyderabad_location_suggestions()
 selected_loc_name = wiz.get("venue_name", "Rajiv Gandhi International Cricket Stadium, Uppal")
-venue_info = suggestions.get(selected_loc_name, next(iter(suggestions.values())))
-venue_coords = (venue_info["lat"], venue_info["lon"])
-venue_key = venue_info.get("key", "uppal_stadium")
+if wiz.get("venue_latlon"):
+    venue_coords = (float(wiz["venue_latlon"][0]), float(wiz["venue_latlon"][1]))
+    venue_key = f"custom_{abs(int(venue_coords[0]*100))}_{abs(int(venue_coords[1]*100))}"
+    venue_info = {"capacity": wiz.get("attendance", 25000)}
+else:
+    venue_info = suggestions.get(selected_loc_name, next(iter(suggestions.values())))
+    venue_coords = (venue_info["lat"], venue_info["lon"])
+    venue_key = venue_info.get("key", "uppal_stadium")
 event_name = wiz.get("event_name", "SRH IPL Match 2026")
 event_type = wiz.get("event_type", "Cricket / Sports Match")
-event_date = wiz.get("event_date", pd.to_datetime("2026-04-15").date())
+event_date = wiz.get("event_date", date.today())
 start_time = wiz.get("start_time", "19:30")
 attendance = int(wiz.get("attendance", venue_info.get("capacity", 39000)))
 phase = wiz.get("phase", "ingress")
+private_val = int(wiz.get("private_pct", st.session_state.get("private_pct", 60)))
+shift_val = float(wiz.get("shift_pct", st.session_state.get("shift_pct", 0)))
 
 _hosp = VC.nearest_hospital(venue_coords[0], venue_coords[1])
 hospital_latlon = (float(_hosp["Latitude"]), float(_hosp["Longitude"])) if _hosp else None
@@ -145,9 +154,9 @@ _params = {
     "attendance": attendance,
     "start_time": start_time,
     "phase": phase,
-    "mode_share": E.mode_share_with_private_total(st.session_state.get("private_pct", 60) / 100),
+    "mode_share": E.mode_share_with_private_total(private_val / 100),
     "approach_share": dict(E.DEFAULT_APPROACH_SHARE),
-    "shift_pct": float(st.session_state.get("shift_pct", 0)),
+    "shift_pct": shift_val,
     "event_date": event_date,
     "event_name": event_name,
     "venue_latlon": venue_coords,
@@ -161,9 +170,12 @@ if _force or "res" not in st.session_state:
     try:
         net_path = VC.get_road_network_path(venue_key, venue_coords[0], venue_coords[1], force_retry=_force)
         D, NET = get_network(str(net_path))
+        st.session_state["base_D"] = D
         st.session_state["active_D"] = D
         st.session_state["active_NET"] = NET
         st.session_state["active_venue_key"] = venue_key
+        st.session_state["blocked_roads"] = []
+        st.session_state["map_focus_mode"] = "all"
         with st.spinner("Generating AI traffic plan..." if not is_te else "ట్రాఫిక్ ప్రణాళిక రూపొందించబడుతోంది..."):
             st.session_state["res"] = E.run_scenario(D, _params, PACK)
             st.session_state["chat_event_name"] = event_name
@@ -224,7 +236,7 @@ with chat_col:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
                 if msg["role"] == "assistant" and msg.get("source"):
-                    st.caption(GC.source_badge(msg["source"], lang))
+                    st.caption(GC.source_badge(msg["source"], lang, msg.get("tools_used")))
 
     with st.form("workspace_chat_form", clear_on_submit=True):
         fc1, fc2 = st.columns([0.82, 0.18])
@@ -238,8 +250,39 @@ with chat_col:
     active_q = quick_q or (user_q.strip() if sent and user_q.strip() else None)
     if active_q:
         st.session_state["chat_history"].append({"role": "user", "content": active_q})
-        ans, src = GC.generate_response(active_q, res, lang=lang, chat_history=st.session_state["chat_history"])
-        st.session_state["chat_history"].append({"role": "assistant", "content": ans, "source": src})
+        agent_ctx = {
+            "res": res,
+            "ops": ops,
+            "conf": conf,
+            "D": D,
+            "base_D": st.session_state.get("base_D", D),
+            "pack": PACK,
+            "venue_key": venue_key,
+            "lang": lang,
+            "blocked_roads": st.session_state.get("blocked_roads", []),
+            "map_focus_mode": st.session_state.get("map_focus_mode", "all"),
+            "plan_updated": False,
+        }
+        ans, src, tools_used = GC.generate_harness_response(
+            active_q,
+            res,
+            lang=lang,
+            chat_history=st.session_state["chat_history"],
+            ops=ops,
+            conf=conf,
+            D=D,
+            venue_key=venue_key,
+            extra_ctx=agent_ctx,
+        )
+        if agent_ctx.get("plan_updated"):
+            st.session_state["res"] = agent_ctx["res"]
+            st.session_state["active_D"] = agent_ctx["D"]
+            st.session_state["blocked_roads"] = agent_ctx.get("blocked_roads", [])
+        if agent_ctx.get("map_focus_mode") != st.session_state.get("map_focus_mode", "all"):
+            st.session_state["map_focus_mode"] = agent_ctx["map_focus_mode"]
+        st.session_state["chat_history"].append(
+            {"role": "assistant", "content": ans, "source": src, "tools_used": tools_used}
+        )
         st.rerun()
 
 with work_col:
@@ -258,11 +301,45 @@ with work_col:
         wt4 = None
 
     with wt1:
+        # Top 3 (#1): Executive Before vs After Impact Card
+        impact = EB.compute_before_after_impact(res)
+        ex1, ex2, ex3 = st.columns(3)
+        ex1.success(
+            f"**{'తగ్గిన రద్దీ రోడ్లు' if is_te else 'Gridlock Relieved'}**\n\n"
+            f"**{impact['roads_relieved']}** {'తక్కువ రోడ్లు (vs సాధారణం)' if is_te else 'fewer roads over cap'}"
+        )
+        ex2.info(
+            f"**{'అంబులెన్స్ ఆదా సమయం' if is_te else 'Ambulance Time Saved'}**\n\n"
+            f"**{impact['ambulance_saved_min']} min** ({impact['free_min']}m vs {impact['unprotected_min']}m)"
+        )
+        ex3.warning(
+            f"**{'మెట్రో / నడక ద్వారా' if is_te else 'Off-Road Transit Relief'}**\n\n"
+            f"**{impact['off_road_people']:,}** {'ప్రయాణికులు (ASSUMED)' if is_te else 'attendees (ASSUMED)'}"
+        )
+
         m1, m2, m3, m4 = st.columns(4)
         m1.metric(t("metric_vehicles", lang), f"{dem['total_vehicles']:,}")
         m2.metric(t("metric_peak_pcu", lang), f"{dem['peak_hourly_pcu']:,.0f}")
         m3.metric(t("metric_max_vc", lang), f"{so['max_vc']:.2f}", f"{so['max_vc'] - sn['max_vc']:+.2f}", delta_color="inverse")
         m4.metric(t("metric_roads_over_cap", lang), so["congested"], f"{so['congested'] - sn['congested']:+d}", delta_color="inverse")
+
+        focus_mode = st.session_state.get("map_focus_mode", "all")
+        blocked_list = st.session_state.get("blocked_roads", [])
+        if focus_mode != "all" or blocked_list:
+            fb1, fb2 = st.columns([0.72, 0.28])
+            status_bits = []
+            if focus_mode != "all":
+                status_bits.append(f"Map focused on **{focus_mode.upper()}**")
+            if blocked_list:
+                status_bits.append(f"Blocked roads: **{', '.join(blocked_list)}**")
+            fb1.warning(" · ".join(status_bits))
+            if fb2.button("🔄 Reset Map / Blocks" if not is_te else "🔄 మ్యాప్ రీసెట్", use_container_width=True):
+                st.session_state["map_focus_mode"] = "all"
+                if blocked_list and "base_D" in st.session_state:
+                    st.session_state["active_D"] = st.session_state["base_D"]
+                    st.session_state["blocked_roads"] = []
+                    st.session_state["force_retry"] = True
+                st.rerun()
 
         mc1, mc2 = st.columns([0.65, 0.35])
         view = mc1.radio(
@@ -274,7 +351,13 @@ with work_col:
         try:
             from streamlit_folium import st_folium
             st_folium(
-                make_map(D, res, use_naive=view.startswith("Naive"), signals=ops["signals"] if show_signals else None),
+                make_map(
+                    D,
+                    res,
+                    use_naive=view.startswith("Naive"),
+                    signals=ops["signals"] if show_signals else None,
+                    focus_mode=focus_mode,
+                ),
                 height=420,
                 use_container_width=True,
                 returned_objects=[],
@@ -306,10 +389,37 @@ with work_col:
     with wt2:
         base_rep = build_telugu_report(res) if is_te else res["report"]
         full_rep = OE.build_12_section_report(base_rep, ops, res, conf, lang=lang)
-        d1, d2, d3 = st.columns(3)
+        pdf_bytes = EB.build_official_pdf(res, ops, conf)
+
+        # Top 3 (#2): Official PDF Brief + existing downloads
+        d0, d1, d2, d3 = st.columns(4)
+        d0.download_button(
+            "📄 అధికారిక PDF" if is_te else "📄 Official PDF Brief",
+            pdf_bytes,
+            f"traffic_brief_{event_name}.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+        )
         d1.download_button(t("dl_md", lang), full_rep, f"traffic_plan_{event_name}.md", use_container_width=True)
         d2.download_button(t("dl_txt", lang), full_rep.replace("#", "").replace("**", ""), f"traffic_plan_{event_name}.txt", use_container_width=True)
         d3.download_button(t("dl_csv", lang), res["table_opt"].to_csv(index=False), "hotspots.csv", use_container_width=True)
+
+        # Top 3 (#3): Ready-to-Send Multi-Agency & Public Advisory Briefs
+        with st.expander("📢 " + ("భాగస్వామ్య విభాగాల సందేశాలు (1-క్లిక్ కాపీ)" if is_te else "Share Multi-Agency & Public Briefs (1-Click Copy)"), expanded=True):
+            briefs = EB.build_agency_briefs(res, ops, lang=lang)
+            bc1, bc2 = st.columns(2)
+            with bc1:
+                st.markdown(f"**{briefs['public']['title']}**")
+                st.code(briefs["public"]["text"], language=None)
+                st.markdown(f"**{briefs['metro']['title']}**")
+                st.code(briefs["metro"]["text"], language=None)
+            with bc2:
+                st.markdown(f"**{briefs['rtc']['title']}**")
+                st.code(briefs["rtc"]["text"], language=None)
+                st.markdown(f"**{briefs['officers']['title']}**")
+                st.code(briefs["officers"]["text"], language=None)
+
         st.markdown(full_rep)
 
     with wt3:

@@ -1,40 +1,39 @@
 """
-Groq LLaMA Chatbot Engine for Traffic Event Co-Pilot.
-Falls back to rule-based answers for the 5 known police question types (fast, grounded).
-Calls Groq LLaMA 3.1 only for open-ended questions outside the rule-based categories.
-Supports bilingual output: English and Telugu (తెలుగు).
-API key read from GROQ_API_KEY environment variable (stored in .env, never in code).
+Groq Agentic Tool-Calling Harness for Traffic Event Co-Pilot.
+- Runs a continuous multi-step tool-calling loop (up to 8 steps) across 23 domain tools
+  (src/agent_tools.py) so the LLM retrieves exact figures from every dashboard source
+  before finalizing its answer.
+- Gracefully falls back to rule-based answers (src/police_chatbot.py) when offline
+  or when GROQ_API_KEY is unavailable.
+- Strictly single-language output: English OR Telugu (తెలుగు).
 """
 from __future__ import annotations
 
+import json
 import os
-import re
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-# ---------------------------------------------------------------------------
-# 1.  Load .env if python-dotenv is available (graceful fallback)
-# ---------------------------------------------------------------------------
 try:
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 except ImportError:
-    pass  # dotenv not installed — user must set GROQ_API_KEY in environment
+    pass
 
-# Import police_chatbot for the rule-based layer
 try:
-    import police_chatbot as _PC  # rule-based engine already built
+    import police_chatbot as _PC
     _PC_AVAILABLE = True
 except ImportError:
     _PC_AVAILABLE = False
 
-# ---------------------------------------------------------------------------
-# 2.  Groq client (lazy init — only created on first open-ended call)
-# ---------------------------------------------------------------------------
+import agent_tools as AT
+
 _groq_client = None
-_GROQ_MODEL = "llama-3.1-8b-instant"   # fastest; switch to llama-3.3-70b-versatile for smarter
+_HARNESS_MODEL = "llama-3.3-70b-versatile"
+_FALLBACK_MODEL = "llama-3.1-8b-instant"
+_MAX_HARNESS_STEPS = 8
 
 
 def _get_groq_client():
@@ -45,7 +44,7 @@ def _get_groq_client():
     if not api_key:
         return None
     try:
-        from groq import Groq  # pip install groq
+        from groq import Groq
         _groq_client = Groq(api_key=api_key)
         return _groq_client
     except ImportError:
@@ -57,61 +56,195 @@ def groq_available() -> bool:
     return _get_groq_client() is not None
 
 
-# ---------------------------------------------------------------------------
-# 3.  Build a compact res summary for the Groq system prompt
-#     (keeps token usage low — only factual numbers, no prose)
-# ---------------------------------------------------------------------------
 def _build_res_summary(res: dict[str, Any]) -> str:
     if not res:
         return "No scenario computed yet."
     P = res.get("params", {})
     dem = res.get("demand", {})
     so = res.get("sum_opt", {})
-    corridor = res.get("corridor")
-    hotspots = res.get("hotspots", pd.DataFrame())
-    diversions = res.get("diversions", [])
+    return (
+        f"EVENT: {P.get('event_name', 'Unknown')} | VENUE: {P.get('venue_name', '?')} | "
+        f"PHASE: {P.get('phase', 'ingress')} | START: {P.get('start_time', '?')} | CROWD: {P.get('attendance', 0):,} | "
+        f"VEHICLES: {dem.get('total_vehicles', 0):,} | MAX_VC: {so.get('max_vc', 0):.2f}"
+    )
 
-    lines = [
-        f"EVENT: {P.get('event_name', 'Unknown')} | PHASE: {P.get('phase', 'ingress')} "
-        f"| START: {P.get('start_time', '?')} | CROWD: {P.get('attendance', 0):,}",
-        f"DEMAND: {dem.get('total_vehicles', 0):,} vehicles | "
-        f"Peak PCU/h: {dem.get('peak_hourly_pcu', 0):,.0f} | "
-        f"Metro riders: {dem.get('metro_riders', 0):,.0f} | "
-        f"Pedestrians: {dem.get('pedestrians', 0):,.0f}",
-        f"NETWORK: Max V/C (optimised): {so.get('max_vc', 0):.2f} | "
-        f"Roads over capacity: {so.get('congested', 0)} | Near capacity: {so.get('near', 0)}",
-    ]
 
-    if not hotspots.empty:
-        top = hotspots.head(4)
-        hs_lines = []
-        for idx, (_, r) in enumerate(top.iterrows()):
-            hs_lines.append(
-                f"  [H-{idx+1}] {r.get('street','?')} V/C={r.get('vc',0):.2f} "
-                f"load={r.get('load_pcu_hr',0):,.0f} cap={r.get('capacity_pcu_hr',0):,.0f}"
-            )
-        lines.append("HOTSPOTS:\n" + "\n".join(hs_lines))
-
-    if diversions:
-        div_lines = []
-        for d in diversions[:4]:
-            feasible = "feasible +{extra_m}m".format(**d) if d.get("feasible") else "NO safe detour"
-            div_lines.append(f"  {d.get('tag','[D]')} {d.get('name','?')} V/C={d.get('vc',0):.2f} → {feasible}")
-        lines.append("DIVERSIONS:\n" + "\n".join(div_lines))
-
-    if corridor:
-        lines.append(
-            f"EMERGENCY CORRIDOR [E-1]: {corridor.get('length_m',0):,}m | "
-            f"Free ETA: {corridor.get('free_min',0)} min | "
-            f"Congested ETA: {corridor.get('unprotected_min',0)} min"
+def _rule_or_fallback(query: str, res: dict[str, Any] | None, lang: str) -> tuple[str, str]:
+    is_te = str(lang).strip() == "తెలుగు"
+    if _PC_AVAILABLE:
+        try:
+            rule_ans = _PC.generate_police_response(query, res, lang=lang)
+            if rule_ans and ("###" in rule_ans or len(rule_ans) > 80):
+                return rule_ans, "rule"
+        except Exception:
+            pass
+    if is_te:
+        return (
+            "క్షమించండి, ఈ ప్రశ్నకు నేను ఇప్పుడు సమాధానం ఇవ్వలేకపోతున్నాను. "
+            "దయచేసి రద్దీ, మళ్లింపు, గ్రీన్ కారిడార్ లేదా పోలీసు మోహరింపు గురించి అడగండి.",
+            "fallback",
         )
+    return (
+        "I can answer questions about hotspots, diversions, the emergency corridor, "
+        "police deployment, predictions, signals, or parking.",
+        "fallback",
+    )
 
-    return "\n".join(lines)
+
+def is_clearly_off_topic(query: str) -> bool:
+    """Detect obvious non-traffic general-knowledge queries so they are never answered."""
+    q = str(query).strip().lower()
+    off_topic_markers = (
+        "president of", "prime minister", "capital of", "who won", "weather in london",
+        "recipe", "write a poem", "movie review", "cricket score", "stock price",
+        "who is the", "what is the capital", "tell me a joke", "solve this math",
+    )
+    domain_markers = (
+        "traffic", "road", "route", "hospital", "corridor", "diversion", "hotspot",
+        "signal", "barricade", "parking", "crowd", "pedestrian", "gate", "bus", "metro",
+        "police", "officer", "plan", "event", "venue", "vc", "v/c", "pcu", "block",
+        "closure", "predict", "forecast", "map", "highlight", "show", "reset",
+        "ట్రాఫిక్", "రోడ్డు", "ఆసుపత్రి", "మళ్లింపు", "రద్దీ", "పోలీసు", "ప్లాన్", "సిగ్నల్",
+    )
+    if any(dm in q for dm in domain_markers):
+        return False
+    return any(om in q for om in off_topic_markers)
 
 
-# ---------------------------------------------------------------------------
-# 4.  Main entry point — hybrid rule-based + Groq
-# ---------------------------------------------------------------------------
+def _off_topic_refusal(lang: str) -> str:
+    if str(lang).strip() == "తెలుగు":
+        return (
+            "క్షమించండి, నేను ఆ ప్రశ్నకు సమాధానం ఇవ్వలేను. "
+            "నేను ఈ ట్రాఫిక్ ఈవెంట్ కో-పైలట్ ప్రణాళిక, రోడ్లు, మళ్లింపులు, సిగ్నల్స్ మరియు డాష్‌బోర్డ్‌కు సంబంధించిన ప్రశ్నలకు మాత్రమే సమాధానం ఇవ్వగలను."
+        )
+    return (
+        "I cannot answer that. I can only answer questions and perform actions "
+        "related to this Traffic Event Co-Pilot plan, routes, signals, predictions, and dashboard."
+    )
+
+
+def generate_harness_response(
+    query: str,
+    res: dict[str, Any] | None,
+    lang: str = "English",
+    chat_history: list[dict] | None = None,
+    ops: dict[str, Any] | None = None,
+    conf: dict[str, Any] | None = None,
+    D: Any = None,
+    venue_key: str = "uppal_stadium",
+    client_override: Any = None,
+    extra_ctx: dict[str, Any] | None = None,
+) -> tuple[str, str, list[str]]:
+    """
+    Continuous multi-step tool-calling agent harness.
+    Returns (answer_text, source, tools_used).
+    """
+    is_te = str(lang).strip() == "తెలుగు"
+    if is_clearly_off_topic(query):
+        return _off_topic_refusal(lang), "guardrail", []
+
+    client = client_override or _get_groq_client()
+
+    if client is None or not res:
+        ans, src = _rule_or_fallback(query, res, lang)
+        return ans, src, []
+
+    ctx = extra_ctx if extra_ctx is not None else {}
+    ctx.setdefault("res", res)
+    ctx.setdefault("ops", ops)
+    ctx.setdefault("conf", conf)
+    ctx.setdefault("D", D)
+    ctx.setdefault("venue_key", venue_key)
+    ctx.setdefault("lang", lang)
+
+    res_summary = _build_res_summary(res)
+    lang_instruction = "Respond ONLY in Telugu (తెలుగు) script." if is_te else "Respond ONLY in English."
+
+    system_prompt = f"""You are the Traffic Event Co-Pilot AI Agent Harness.
+You have 18 domain tools to inspect the live simulation AND take actions (block a road and replan, reset blocks, or focus/highlight a specific route on the map).
+
+STRICT RULES:
+1. OFF-TOPIC REFUSAL: If the question is NOT about this traffic event plan, roads, venues, hospital route, diversions, signals, crowd exit, or dashboard actions (e.g. "Who is the President of India?", trivia, general knowledge), DO NOT answer it and DO NOT call any tools. Reply ONLY with: "{_off_topic_refusal(lang)}"
+2. ALWAYS call the relevant tool(s) first before answering — never guess numbers.
+3. If the user says a road is blocked / closed and asks to change the plan, call `block_road_and_replan(road_name=...)`.
+4. If the user asks to show/highlight only the route to the nearest hospital (or diversions/signals/hotspots), call `focus_map_view(mode=...)`.
+5. Label planning heuristics as ASSUMED. Keep answers concise and tactical.
+6. {lang_instruction}
+
+ACTIVE SCENARIO SNAPSHOT:
+{res_summary}
+"""
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    if chat_history:
+        for msg in chat_history[-6:]:
+            if msg.get("role") in ("user", "assistant") and msg.get("content"):
+                messages.append({"role": msg["role"], "content": msg["content"]})
+    messages.append({"role": "user", "content": query})
+
+    tools_used: list[str] = []
+    model_name = _HARNESS_MODEL
+
+    for _step in range(_MAX_HARNESS_STEPS):
+        try:
+            resp = client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                tools=AT.AGENT_TOOL_SCHEMAS,
+                tool_choice="auto",
+                temperature=0.2,
+                max_tokens=768,
+            )
+        except Exception:
+            if model_name != _FALLBACK_MODEL:
+                model_name = _FALLBACK_MODEL
+                continue
+            ans, src = _rule_or_fallback(query, res, lang)
+            return ans, src, tools_used
+
+        choice_msg = resp.choices[0].message
+        tool_calls = getattr(choice_msg, "tool_calls", None)
+
+        if tool_calls:
+            messages.append({
+                "role": "assistant",
+                "content": choice_msg.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments or "{}",
+                        },
+                    }
+                    for tc in tool_calls
+                ],
+            })
+            for tc in tool_calls:
+                t_name = tc.function.name
+                try:
+                    t_args = json.loads(tc.function.arguments or "{}")
+                except Exception:
+                    t_args = {}
+                t_out = AT.dispatch_tool(t_name, t_args, ctx)
+                tools_used.append(t_name)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": t_out,
+                })
+            continue
+
+        final_text = (choice_msg.content or "").strip()
+        if final_text:
+            return final_text, ("harness" if tools_used else "groq"), tools_used
+        break
+
+    ans, src = _rule_or_fallback(query, res, lang)
+    return ans, src, tools_used
+
+
 def generate_response(
     query: str,
     res: dict[str, Any] | None,
@@ -119,108 +252,38 @@ def generate_response(
     chat_history: list[dict] | None = None,
 ) -> tuple[str, str]:
     """
-    Returns (answer_text, source) where source is 'rule' or 'groq' or 'fallback'.
-
-    chat_history: list of {"role": "user"/"assistant", "content": "..."} for Groq context.
+    Backwards-compatible 2-tuple entrypoint (rule-based first, Groq fallback).
     """
-    is_te = str(lang).strip() == "తెలుగు"
-
-    # --- 4a. Rule-based layer first (fast, zero API calls) ---
-    if _PC_AVAILABLE:
-        try:
-            rule_ans = _PC.generate_police_response(query, res, lang=lang)
-            # If rule-based engine returned a meaningful answer (has a heading)
-            if rule_ans and ("###" in rule_ans or len(rule_ans) > 80):
-                return rule_ans, "rule"
-        except Exception:
-            pass
-
-    # --- 4b. Groq LLM fallback ---
-    client = _get_groq_client()
-    if client is None or not res:
-        # No API key / no scenario — return polite fallback
-        if is_te:
-            return (
-                "క్షమించండి, ఈ ప్రశ్నకు నేను ఇప్పుడు సమాధానం ఇవ్వలేకపోతున్నాను. "
-                "దయచేసి రద్దీ, మళ్లింపు, గ్రీన్ కారిడార్ లేదా పోలీసు మోహరింపు "
-                "గురించి అడగండి.",
-                "fallback"
-            )
-        return (
-            "I can answer questions about hotspots, diversions, the emergency corridor, "
-            "police deployment, or parking. Please run the Co-Pilot first if you haven't.",
-            "fallback"
-        )
-
-    res_summary = _build_res_summary(res)
-    lang_instruction = "Respond in Telugu (తెలుగు) script." if is_te else "Respond in English."
-
-    system_prompt = f"""You are a professional AI Traffic Event Co-Pilot for Hyderabad Police.
-You help police officers understand and implement the traffic management plan.
-
-STRICT RULES:
-1. Only use numbers and facts from the SCENARIO DATA below — never invent figures.
-2. If a fact is not in the data, say "Data not available for this scenario."
-3. All planning heuristics are ASSUMED — label them clearly.
-4. Keep responses concise and tactical — suitable for a police officer on duty.
-5. {lang_instruction}
-
-SCENARIO DATA:
-{res_summary}
-"""
-
-    messages = [{"role": "system", "content": system_prompt}]
-
-    # Include recent conversation context (last 6 turns max)
-    if chat_history:
-        for msg in chat_history[-6:]:
-            if msg.get("role") in ("user", "assistant"):
-                messages.append({"role": msg["role"], "content": msg["content"]})
-
-    messages.append({"role": "user", "content": query})
-
-    try:
-        response = client.chat.completions.create(
-            model=_GROQ_MODEL,
-            messages=messages,
-            max_tokens=512,
-            temperature=0.3,   # low temp = factual, grounded
-        )
-        answer = response.choices[0].message.content.strip()
-        return answer, "groq"
-    except Exception as exc:
-        err = str(exc)
-        if is_te:
-            return f"గ్రోక్ AI కనెక్షన్ విఫలమైంది: {err[:80]}", "error"
-        return f"Groq AI connection failed: {err[:80]}", "error"
+    ans, src = _rule_or_fallback(query, res, lang)
+    if src == "rule":
+        return ans, src
+    h_ans, h_src, _ = generate_harness_response(query, res, lang=lang, chat_history=chat_history)
+    return h_ans, h_src
 
 
-# ---------------------------------------------------------------------------
-# 5.  Greeting message (called when plan first loads)
-# ---------------------------------------------------------------------------
 def greeting(event_name: str, lang: str = "English") -> str:
     is_te = str(lang).strip() == "తెలుగు"
-    groq_badge = "🤖 AI" if groq_available() else "📋 Rule-Based"
+    mode = "🤖 18-Tool AI Harness" if groq_available() else "📋 Rule-Based"
     if is_te:
         return (
-            f"నమస్కారం, ఆఫీసర్. **{event_name}** ఈవెంట్ కోసం ట్రాఫిక్ కార్యాచరణ "
-            f"ప్రణాళిక సిద్ధంగా ఉంది. {groq_badge} మోడ్‌లో పనిచేస్తున్నాను. "
-            f"రద్దీ ప్రాంతాలు, ట్రాఫిక్ మళ్లింపులు, అత్యవసర కారిడార్ లేదా "
-            f"పోలీసు సిబ్బంది మోహరింపు గురించి నన్ను అడగండి."
+            f"నమస్కారం, ఆఫీసర్. **{event_name}** ఈవెంట్ కోసం ట్రాఫిక్ కార్యాచరణ ప్రణాళిక సిద్ధంగా ఉంది. "
+            f"({mode}). రద్దీ కేంద్రాలు, మళ్లింపులు, సిగ్నల్స్, అంచనాలు లేదా ఏ ప్రశ్నైనా అడగండి."
         )
     return (
-        f"Hello, Officer. The traffic operation plan for **{event_name}** is ready. "
-        f"Running in {groq_badge} mode. "
-        f"Ask me about hotspots, diversions, the emergency corridor, "
-        f"deployment, or any operational question about this plan."
+        f"Hello, Officer. The traffic operation plan for **{event_name}** is ready ({mode}). "
+        f"Ask about hotspots, diversions, signals, road blocks, or say 'Show route to nearest hospital'."
     )
 
 
-# ---------------------------------------------------------------------------
-# 6.  Source badge helper (shown in chat UI next to AI responses)
-# ---------------------------------------------------------------------------
-def source_badge(source: str, lang: str = "English") -> str:
+def source_badge(source: str, lang: str = "English", tools_used: list[str] | None = None) -> str:
     is_te = str(lang).strip() == "తెలుగు"
+    if source == "guardrail":
+        return "🛡️ Scope Guardrail" if not is_te else "🛡️ పరిధి నియంత్రణ"
+    if source == "harness":
+        trace = " → ".join(dict.fromkeys(tools_used or []))
+        if is_te:
+            return f"🤖 ఏజెంట్ హార్నెస్ ({trace})" if trace else "🤖 ఏజెంట్ హార్నెస్"
+        return f"🤖 Agent Harness · Tools: `{trace}`" if trace else "🤖 Agent Harness"
     if source == "groq":
         return "🤖 AI-assisted (Groq)" if not is_te else "🤖 AI-సహాయం (Groq)"
     if source == "rule":

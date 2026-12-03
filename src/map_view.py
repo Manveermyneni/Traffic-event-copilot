@@ -18,7 +18,7 @@ def _colour(vc):
     return "#d62728" if vc > 1.0 else "#ffbf00" if vc >= 0.8 else "#2ca02c"
 
 
-def make_map(D, res, use_naive=False, show_zones=True, signals=None):
+def make_map(D, res, use_naive=False, show_zones=True, signals=None, focus_mode="all"):
     venue_center = res.get("params", {}).get("venue_latlon") or STADIUM
     m = folium.Map(location=venue_center, zoom_start=14, tiles="OpenStreetMap", control_scale=True)
     base = folium.FeatureGroup("Main roads (grey)")
@@ -27,67 +27,72 @@ def make_map(D, res, use_naive=False, show_zones=True, signals=None):
             folium.PolyLine(_coords(D, u, v), color="#b0b0b0", weight=1.5, opacity=.7).add_to(base)
     base.add_to(m)
 
-    tbl = res["table_naive" if use_naive else "table_opt"]
-    roads = folium.FeatureGroup("Event load (V/C)")
-    for _, r in tbl.iterrows():
-        if r.vc < 0.5:
-            continue
-        tip = (f"<b>{r['name']}</b><br>{r.road_type}, {r.lanes} lane(s)<br>"
-               f"load {r.load_pcu_hr:,.0f} / capacity {r.capacity_pcu_hr:,.0f} PCU/h<br>"
-               f"<b>V/C {r.vc:.2f}</b>, delay {r.delay_sec:.0f}s<br>fed by: {r.fed_by or 'n/a'}")
-        folium.PolyLine(_coords(D, int(r.u), int(r.v)), color=_colour(r.vc),
-                        weight=3 + min(r.vc, 3) * 1.5, opacity=.9, tooltip=folium.Tooltip(tip)).add_to(roads)
-    roads.add_to(m)
+    show_all = (focus_mode == "all")
 
-    # Tactical Hotspot Markers [H]
-    hotspot_group = folium.FeatureGroup("Hotspot checkpoints [H]")
-    tagged_hs = res.get("tagged_hotspots", [])
-    for h in tagged_hs[:6]:
-        u, v = int(h["u"]), int(h["v"])
-        mid_lat, mid_lon = node_xy(D, v)
-        h_tip = (
-            f"<b>[{h['tag']}] Hotspot: {h['street']}</b><br>"
-            f"V/C: <b>{h['vc']:.2f}</b> | Load: {h['load_pcu_hr']:,.0f} PCU/h<br>"
-            f"Capacity: {h['capacity_pcu_hr']:,.0f} PCU/h ({h['lanes']} lanes)<br>"
-            f"Traffic stream: {h['fed_by']}"
-        )
-        icon_color = "red" if h["vc"] > 1.0 else "orange"
-        folium.Marker(
-            (mid_lat, mid_lon),
-            tooltip=folium.Tooltip(h_tip),
-            icon=folium.Icon(color=icon_color, icon="exclamation-triangle", prefix="fa")
-        ).add_to(hotspot_group)
-    hotspot_group.add_to(m)
+    if show_all or focus_mode == "hotspots":
+        tbl = res["table_naive" if use_naive else "table_opt"]
+        roads = folium.FeatureGroup("Event load (V/C)")
+        for _, r in tbl.iterrows():
+            if r.vc < 0.5:
+                continue
+            tip = (f"<b>{r['name']}</b><br>{r.road_type}, {r.lanes} lane(s)<br>"
+                   f"load {r.load_pcu_hr:,.0f} / capacity {r.capacity_pcu_hr:,.0f} PCU/h<br>"
+                   f"<b>V/C {r.vc:.2f}</b>, delay {r.delay_sec:.0f}s<br>fed by: {r.fed_by or 'n/a'}")
+            folium.PolyLine(_coords(D, int(r.u), int(r.v)), color=_colour(r.vc),
+                            weight=3 + min(r.vc, 3) * 1.5, opacity=.9, tooltip=folium.Tooltip(tip)).add_to(roads)
+        roads.add_to(m)
+
+        # Tactical Hotspot Markers [H]
+        hotspot_group = folium.FeatureGroup("Hotspot checkpoints [H]")
+        tagged_hs = res.get("tagged_hotspots", [])
+        for h in tagged_hs[:6]:
+            u, v = int(h["u"]), int(h["v"])
+            mid_lat, mid_lon = node_xy(D, v)
+            h_tip = (
+                f"<b>[{h['tag']}] Hotspot: {h['street']}</b><br>"
+                f"V/C: <b>{h['vc']:.2f}</b> | Load: {h['load_pcu_hr']:,.0f} PCU/h<br>"
+                f"Capacity: {h['capacity_pcu_hr']:,.0f} PCU/h ({h['lanes']} lanes)<br>"
+                f"Traffic stream: {h['fed_by']}"
+            )
+            icon_color = "red" if h["vc"] > 1.0 else "orange"
+            folium.Marker(
+                (mid_lat, mid_lon),
+                tooltip=folium.Tooltip(h_tip),
+                icon=folium.Icon(color=icon_color, icon="exclamation-triangle", prefix="fa")
+            ).add_to(hotspot_group)
+        hotspot_group.add_to(m)
 
     # Emergency Corridor [E-1]
-    if res.get("corridor"):
+    if (show_all or focus_mode == "hospital") and res.get("corridor"):
         c = res["corridor"]
         em = folium.FeatureGroup("Emergency corridor [E-1]")
+        w = 8 if focus_mode == "hospital" else 6
         for u, v in c["edges"]:
-            folium.PolyLine(_coords(D, u, v), color="#6a0dad", weight=6, opacity=.9, dash_array="10 8",
+            folium.PolyLine(_coords(D, u, v), color="#6a0dad", weight=w, opacity=.95, dash_array="10 8" if show_all else None,
                             tooltip="Protected emergency corridor [E-1]").add_to(em)
         em.add_to(m)
         la, lo = node_xy(D, c["path"][0])
-        hosp_tip = f"<b>[E-1] Hospital Gate</b><br>Protected ETA: {c.get('free_min', 0)} min (Congested ETA: {c.get('unprotected_min', 0)} min)"
+        hosp_tip = f"<b>[E-1] Nearest Hospital Route</b><br>Protected ETA: {c.get('free_min', 0)} min (Congested ETA: {c.get('unprotected_min', 0)} min)"
         folium.Marker((la, lo), tooltip=hosp_tip,
                       icon=folium.Icon(color="purple", icon="plus", prefix="fa")).add_to(m)
 
     # Recommended Diversions [D]
-    dv = folium.FeatureGroup("Recommended diversions [D]")
-    for idx, d in enumerate(res.get("diversions", [])):
-        d_tag = d.get("tag", f"D-{idx+1}")
-        if d.get("feasible") and d.get("path"):
-            pts = [node_xy(D, n) for n in d["path"]]
-            d_tip = f"<b>[{d_tag}] Diversion for {d['name']}</b><br>Detour penalty: +{d['extra_m']:,} m, +{d['extra_s']} s"
-            folium.PolyLine(pts, color="#1f77b4", weight=5, dash_array="4 6",
-                            tooltip=d_tip).add_to(dv)
-            folium.Marker(pts[0], tooltip=f"[{d_tag}] Diversion Entry: {d['name']}",
-                          icon=folium.Icon(color="blue", icon="share", prefix="fa")).add_to(dv)
-    dv.add_to(m)
+    if show_all or focus_mode == "diversions":
+        dv = folium.FeatureGroup("Recommended diversions [D]")
+        for idx, d in enumerate(res.get("diversions", [])):
+            d_tag = d.get("tag", f"D-{idx+1}")
+            if d.get("feasible") and d.get("path"):
+                pts = [node_xy(D, n) for n in d["path"]]
+                d_tip = f"<b>[{d_tag}] Diversion for {d['name']}</b><br>Detour penalty: +{d['extra_m']:,} m, +{d['extra_s']} s"
+                folium.PolyLine(pts, color="#1f77b4", weight=6 if focus_mode == "diversions" else 5, dash_array="4 6",
+                                tooltip=d_tip).add_to(dv)
+                folium.Marker(pts[0], tooltip=f"[{d_tag}] Diversion Entry: {d['name']}",
+                              icon=folium.Icon(color="blue", icon="share", prefix="fa")).add_to(dv)
+        dv.add_to(m)
 
-    # Turn-back points from data/manual_locations.csv
+    # Turn-back points from data/manual_locations.csv (only in full view)
     manual_df = load_manual_locations()
-    if not manual_df.empty and "Type" in manual_df.columns:
+    if show_all and not manual_df.empty and "Type" in manual_df.columns:
         tb_mask = manual_df["Type"].astype(str).str.strip().str.lower() == "turnback"
         tb_rows = manual_df[tb_mask]
         tb_with_coords = []
@@ -142,17 +147,18 @@ def make_map(D, res, use_naive=False, show_zones=True, signals=None):
             folium.CircleMarker(a["latlon"], radius=7, color="#1f4e9c", fill=True, fill_opacity=.9,
                                 tooltip=f"Approach: {name} ({a['share']*100:.0f}% of traffic)").add_to(pts)
 
-    if show_zones:
+    if show_all and show_zones:
         tagged_p = res.get("tagged_parking", [])
         if tagged_p:
-            for p in tagged_p:
+            # Cap at top 3 parking clusters so the map stays clean
+            for p in tagged_p[:3]:
                 folium.Marker(
                     p["xy"],
                     tooltip=f"<b>[{p['tag']}] Parking / Holding Zone</b>",
                     icon=folium.Icon(color="cadetblue", icon="car", prefix="fa")
                 ).add_to(pts)
         else:
-            for p in res["parking"]:
+            for p in res["parking"][:3]:
                 folium.CircleMarker(node_xy(D, p), radius=3, color="#555", fill=True,
                                     tooltip="Assumed parking / drop-off zone").add_to(pts)
 
@@ -167,7 +173,7 @@ def make_map(D, res, use_naive=False, show_zones=True, signals=None):
 
     pts.add_to(m)
 
-    if signals:
+    if (show_all or focus_mode == "signals") and signals:
         sig_group = folium.FeatureGroup("Traffic signals [SIGNAL]")
         for sg in signals:
             lat, lon = sg.get("lat"), sg.get("lon")
