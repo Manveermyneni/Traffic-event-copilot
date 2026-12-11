@@ -120,12 +120,56 @@ def t_get_emergency_corridor(ctx: dict[str, Any], **_: Any) -> str:
     })
 
 
-def t_get_nearest_hospitals(ctx: dict[str, Any], **_: Any) -> str:
+_NON_EMERGENCY_KEYWORDS = (
+    "fertility", "ivf", "dental", "eye ", "optical", "skin", "derma",
+    "cosmetic", "hair", "ayurved", "homeo", "physiotherapy", "diagnostic",
+)
+_REAL_HOSPITAL_KEYWORDS = (
+    "hospital", "clinic", "medical", "care", "health", "nursing",
+    "trauma", "institute", "medicity", "apollo", "kims", "yashoda", "rainbow", "omega",
+)
+
+
+def _load_emergency_hospitals(v_lat: float, v_lon: float) -> list[dict[str, Any]]:
+    """Load real multi-specialty / emergency hospitals sorted by distance, excluding fertility/dental/non-hospitals."""
+    import math
+    df = pd.read_csv(VC.HOSPITALS_CSV)
+    rows = []
+    for _, r in df.iterrows():
+        h_name = str(r["Hospital_Name"]).strip()
+        hl = h_name.lower()
+        if any(kw in hl for kw in _NON_EMERGENCY_KEYWORDS):
+            continue
+        if not any(kw in hl for kw in _REAL_HOSPITAL_KEYWORDS):
+            continue
+        h_lat = float(r["Latitude"])
+        h_lon = float(r["Longitude"])
+        dlat = math.radians(h_lat - v_lat)
+        dlon = math.radians(h_lon - v_lon)
+        a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(v_lat)) * math.cos(math.radians(h_lat)) * math.sin(dlon / 2) ** 2
+        dist_km = round(6371.0 * 2 * math.asin(math.sqrt(a)), 2)
+        rows.append({
+            "hospital_name": h_name,
+            "area": str(r.get("Area", "")),
+            "distance_km": dist_km,
+            "latitude": h_lat,
+            "longitude": h_lon,
+        })
+    rows.sort(key=lambda x: x["distance_km"])
+    return rows
+
+
+def t_get_nearest_hospitals(ctx: dict[str, Any], limit: int = 5, **_: Any) -> str:
     res = ctx.get("res") or {}
     latlon = res.get("params", {}).get("venue_latlon")
     if not latlon:
-        return _json({"nearest": None})
-    return _json({"nearest": VC.nearest_hospital(float(latlon[0]), float(latlon[1]))})
+        return _json({"hospitals": []})
+    v_lat, v_lon = float(latlon[0]), float(latlon[1])
+    try:
+        rows = _load_emergency_hospitals(v_lat, v_lon)
+        return _json({"hospitals": rows[:max(1, min(int(limit), 10))]})
+    except Exception:
+        return _json({"nearest": VC.nearest_hospital(v_lat, v_lon)})
 
 
 def t_get_parking_and_turnbacks(ctx: dict[str, Any], **_: Any) -> str:
@@ -261,13 +305,75 @@ def t_reset_road_blocks(ctx: dict[str, Any], **_: Any) -> str:
     return _json({"status": "reset", "new_max_vc": new_res["sum_opt"]["max_vc"]})
 
 
-def t_focus_map_view(ctx: dict[str, Any], mode: str = "hospital", **_: Any) -> str:
-    """Highlight ONLY a specific route/layer on the map: hospital, diversions, hotspots, signals, or all."""
+def t_focus_map_view(ctx: dict[str, Any], mode: str = "hospital", hospital_name: str = "", **_: Any) -> str:
+    """
+    Highlight ONLY a specific route/layer on the map: hospital, diversions, hotspots, signals, or all.
+    If mode == 'hospital' and hospital_name is provided, computes the actual shortest road path
+    on D to that hospital and updates the highlighted corridor on the live map.
+    """
     valid = {"all", "hospital", "diversions", "hotspots", "signals"}
     m = str(mode).strip().lower()
     if m not in valid:
         m = "all"
     ctx["map_focus_mode"] = m
+
+    if m == "hospital" and hospital_name and ctx.get("D") is not None and ctx.get("res") is not None:
+        import networkx as nx
+        D = ctx["D"]
+        res = ctx["res"]
+        latlon = res.get("params", {}).get("venue_latlon")
+        if latlon:
+            hospitals = _load_emergency_hospitals(float(latlon[0]), float(latlon[1]))
+            q = hospital_name.strip().lower()
+            match = next((h for h in hospitals if q in h["hospital_name"].lower()), None)
+            if match is None:
+                import difflib
+                names = [h["hospital_name"] for h in hospitals]
+                close = difflib.get_close_matches(hospital_name.strip(), names, n=1, cutoff=0.4)
+                if close:
+                    match = next((h for h in hospitals if h["hospital_name"] == close[0]), None)
+            if match:
+                v_node = E.nearest_node(D, float(latlon[0]), float(latlon[1]))
+                h_node = E.nearest_node(D, match["latitude"], match["longitude"])
+                try:
+                    try:
+                        path = nx.shortest_path(D, v_node, h_node, weight="t_opt")
+                    except nx.NetworkXNoPath:
+                        path = nx.shortest_path(D, h_node, v_node, weight="t_opt")
+                    edges = list(zip(path[:-1], path[1:]))
+                    length_m = round(sum(float(D[u][v].get("length", 0)) for u, v in edges))
+                    free_min = round(sum(float(D[u][v].get("t0", 0)) for u, v in edges) / 60.0, 1)
+                    unprot_min = round(sum(float(D[u][v].get("t_opt", D[u][v].get("t0", 0))) for u, v in edges) / 60.0, 1)
+                    streets = []
+                    for u, v in edges:
+                        nm = D[u][v].get("name", "")
+                        if isinstance(nm, list):
+                            nm = nm[0]
+                        nm = str(nm or "").strip()
+                        if nm and (not streets or streets[-1] != nm):
+                            streets.append(nm)
+                    res["corridor"] = {
+                        "path": path,
+                        "edges": edges,
+                        "length_m": length_m,
+                        "free_min": free_min,
+                        "unprotected_min": max(free_min, unprot_min),
+                        "hospital_name": match["hospital_name"],
+                        "hospital_latlon": [match["latitude"], match["longitude"]],
+                    }
+                    ctx["plan_updated"] = True
+                    return _json({
+                        "map_focus_mode": "hospital",
+                        "hospital_name": match["hospital_name"],
+                        "distance_km": match["distance_km"],
+                        "route_length_m": length_m,
+                        "free_min": free_min,
+                        "unprotected_min": max(free_min, unprot_min),
+                        "streets_along_route": streets,
+                    })
+                except Exception as exc:
+                    return _json({"map_focus_mode": "hospital", "error": f"Could not route to {match['hospital_name']}: {exc}"})
+
     return _json({"map_focus_mode": m, "message": f"Map updated to highlight '{m}'."})
 
 
@@ -315,7 +421,7 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     _schema("get_road_details", "Look up load, capacity, V/C, and delay for a specific road by name.", {"road_name": {"type": "string"}}),
     _schema("get_diversions", "Read diversion routes [D] with feasibility and detour penalties.", {"only_feasible": {"type": "boolean"}}),
     _schema("get_emergency_corridor", "Read emergency hospital corridor [E-1] distance and clear vs congested ETA."),
-    _schema("get_nearest_hospitals", "Read nearest verified hospital details for the venue."),
+    _schema("get_nearest_hospitals", "Read top nearest verified hospitals sorted by distance (km) from the venue.", {"limit": {"type": "integer", "description": "Number of nearest hospitals to return (default 5)."}}),
     _schema("get_parking_and_turnbacks", "Read primary parking clusters [P] and police turn-back checkpoints."),
     _schema("get_police_advisories", "Read official police advisory diversions for the event date."),
     _schema("get_traffic_prediction", "Forecast road V/C +15, +30, or +60 min ahead under clear/rain/fog weather.", {"minutes_ahead": {"type": "integer", "enum": [15, 30, 60]}, "weather": {"type": "string", "enum": ["clear", "rain", "fog"]}}),
@@ -325,7 +431,7 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     _schema("get_pedestrian_and_confidence", "Read crowd exit gates [PED-1..4], crush risk, and 6-check reliability score."),
     _schema("block_road_and_replan", "ACTION: Block a named road due to an incident/roadblock and immediately recompute the traffic plan.", {"road_name": {"type": "string", "description": "Name of the road to block, e.g. 'Habsiguda' or 'Street 8'."}}),
     _schema("reset_road_blocks", "ACTION: Clear all temporary road blocks and restore the baseline plan."),
-    _schema("focus_map_view", "ACTION: Highlight ONLY a specific route/layer on the live map.", {"mode": {"type": "string", "enum": ["hospital", "diversions", "hotspots", "signals", "all"]}}),
+    _schema("focus_map_view", "ACTION: Highlight ONLY a specific route/layer on the live map. When mode='hospital' and hospital_name is given, computes and draws the actual shortest road path to that hospital.", {"mode": {"type": "string", "enum": ["hospital", "diversions", "hotspots", "signals", "all"]}, "hospital_name": {"type": "string", "description": "Optional specific hospital name (e.g. 'Rajagiri Hospitals') to route to on the map."}}),
 ]
 
 

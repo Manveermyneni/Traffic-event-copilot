@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Traffic Event Co-Pilot</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 72' fill='none' stroke='%231e40af' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'><path d='M12 6 C22 11 28 11 32 7 C36 11 42 11 52 6 L58 14 C52 21 52 26 53 33 C55 48 48 59 32 67 C16 59 9 48 11 33 C12 26 12 21 6 14 Z'/><path d='M12 23 H52'/><path d='M21 48 L43 32 M43 48 L21 32'/></svg>" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'media',
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter', 'system-ui', 'sans-serif'] },
+          colors: { navy: { 800: '#0b1b48', 900: '#060d24', brand: '#003580' } }
+        }
+      }
+    };
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/htm@3.1.1/dist/htm.umd.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+</head>
+<body class="min-h-screen bg-gradient-to-b from-blue-50/70 via-slate-50 to-white dark:from-slate-950 dark:via-[#070b14] dark:to-[#03050a] text-slate-900 dark:text-slate-100 antialiased">
+  <div id="root"><div class="p-8 text-center text-sm text-slate-500">Loading Traffic Event Co-Pilot...</div></div>
+  <script>
+    window.addEventListener('error', function (e) {
+      var r = document.getElementById('root');
+      if (r) r.innerHTML = '<div style="margin:2rem auto;max-width:600px;padding:1rem;border:1px solid #ef4444;border-radius:12px;color:#b91c1c;background:#fef2f2;font-family:sans-serif"><b>UI Error:</b> ' + (e.message || 'Script failed to load') + '</div>';
+    });
+  </script>
+  <script src="/static/app.js?v=21"></script>
+</body>
+</html>

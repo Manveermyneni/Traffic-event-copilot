@@ -31,8 +31,8 @@ except ImportError:
 import agent_tools as AT
 
 _groq_client = None
-_HARNESS_MODEL = "llama-3.3-70b-versatile"
-_FALLBACK_MODEL = "llama-3.1-8b-instant"
+_HARNESS_MODEL = "openai/gpt-oss-120b"
+_FALLBACK_MODEL = "openai/gpt-oss-20b"
 _MAX_HARNESS_STEPS = 8
 
 
@@ -95,15 +95,15 @@ def is_clearly_off_topic(query: str) -> bool:
     """Detect obvious non-traffic general-knowledge queries so they are never answered."""
     q = str(query).strip().lower()
     off_topic_markers = (
-        "president of", "prime minister", "capital of", "who won", "weather in london",
+        "president of", "prime minister", "pm of", "capital of", "who won", "weather in london",
         "recipe", "write a poem", "movie review", "cricket score", "stock price",
-        "who is the", "what is the capital", "tell me a joke", "solve this math",
+        "who is", "what is the capital", "tell me a joke", "solve this math",
     )
     domain_markers = (
         "traffic", "road", "route", "hospital", "corridor", "diversion", "hotspot",
         "signal", "barricade", "parking", "crowd", "pedestrian", "gate", "bus", "metro",
         "police", "officer", "plan", "event", "venue", "vc", "v/c", "pcu", "block",
-        "closure", "predict", "forecast", "map", "highlight", "show", "reset",
+        "closure", "predict", "forecast", "map", "highlight", "show", "reset", "cone",
         "ట్రాఫిక్", "రోడ్డు", "ఆసుపత్రి", "మళ్లింపు", "రద్దీ", "పోలీసు", "ప్లాన్", "సిగ్నల్",
     )
     if any(dm in q for dm in domain_markers):
@@ -164,12 +164,15 @@ def generate_harness_response(
 You have 18 domain tools to inspect the live simulation AND take actions (block a road and replan, reset blocks, or focus/highlight a specific route on the map).
 
 STRICT RULES:
-1. OFF-TOPIC REFUSAL: If the question is NOT about this traffic event plan, roads, venues, hospital route, diversions, signals, crowd exit, or dashboard actions (e.g. "Who is the President of India?", trivia, general knowledge), DO NOT answer it and DO NOT call any tools. Reply ONLY with: "{_off_topic_refusal(lang)}"
-2. ALWAYS call the relevant tool(s) first before answering — never guess numbers.
-3. If the user says a road is blocked / closed and asks to change the plan, call `block_road_and_replan(road_name=...)`.
-4. If the user asks to show/highlight only the route to the nearest hospital (or diversions/signals/hotspots), call `focus_map_view(mode=...)`.
-5. Label planning heuristics as ASSUMED. Keep answers concise and tactical.
-6. {lang_instruction}
+0. GREETINGS: If the user sends a greeting ("hi", "hello", "hey", "namaste", etc.), greet them warmly as their Traffic Event Co-Pilot for the active event and ask how you can help.
+1. OFF-TOPIC REFUSAL: If the question is NOT about traffic event planning, roads, venues, hospitals, diversions, signals, barricades, crowd management, or dashboard actions (e.g. "Who is the PM of India?", "who is", trivia, general knowledge), DO NOT answer it and DO NOT call any tools. Reply ONLY with: "{_off_topic_refusal(lang)}"
+2. USE REAL NAMES, NEVER CODES: Always refer to roads, junctions, hospitals, and landmarks by their real names (e.g. "Street 8", "Habsiguda Main Road", "Uppal X Roads", "Siris Hospital"). NEVER use internal tag codes like [H-1], [H-2], [D-1], [E-1], [P-1], or [B-1] in your responses.
+3. ALWAYS call the relevant tool(s) first before answering — never guess numbers or hospital names.
+4. PRACTICAL OPERATIONAL REASONING: When the user asks operational "what-if" or resource-shortage questions (e.g., "I don't have barricades available, how can I manage traffic?", or "Siris Hospital is closed, what is the next nearest hospital?"), call the relevant tools to inspect the affected roads/hospitals/signals/officers and give concrete, practical traffic-police alternatives grounded in those real road names and numbers.
+5. If the user says a road is blocked / closed and asks to change the plan, call `block_road_and_replan(road_name=...)`.
+6. If the user asks to show/highlight the route to a hospital (e.g. "Show route to Rajagiri Hospital" or "nearest hospital"), call `focus_map_view(mode="hospital", hospital_name=...)` and report ONLY the exact `streets_along_route`, `route_length_m`, and `free_min` returned by the tool — NEVER invent street names.
+7. Label planning heuristics as ASSUMED. Keep answers concise, clear, and tactical.
+8. {lang_instruction}
 
 ACTIVE SCENARIO SNAPSHOT:
 {res_summary}
@@ -263,15 +266,14 @@ def generate_response(
 
 def greeting(event_name: str, lang: str = "English") -> str:
     is_te = str(lang).strip() == "తెలుగు"
-    mode = "🤖 18-Tool AI Harness" if groq_available() else "📋 Rule-Based"
     if is_te:
         return (
-            f"నమస్కారం, ఆఫీసర్. **{event_name}** ఈవెంట్ కోసం ట్రాఫిక్ కార్యాచరణ ప్రణాళిక సిద్ధంగా ఉంది. "
-            f"({mode}). రద్దీ కేంద్రాలు, మళ్లింపులు, సిగ్నల్స్, అంచనాలు లేదా ఏ ప్రశ్నైనా అడగండి."
+            f"నమస్కారం, ఆఫీసర్. **{event_name}** ఈవెంట్ కోసం ట్రాఫిక్ ప్రణాళిక సిద్ధంగా ఉంది. "
+            f"మీరు ఏదైనా ప్రశ్న అడగవచ్చు."
         )
     return (
-        f"Hello, Officer. The traffic operation plan for **{event_name}** is ready ({mode}). "
-        f"Ask about hotspots, diversions, signals, road blocks, or say 'Show route to nearest hospital'."
+        f"Hello, Officer. The traffic operation plan for **{event_name}** is ready. "
+        f"How can I help you?"
     )
 
 
